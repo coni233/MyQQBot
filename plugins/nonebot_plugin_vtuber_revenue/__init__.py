@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 import time
@@ -31,22 +32,22 @@ __plugin_meta__ = PluginMetadata(
     supported_adapters={"~onebot.v11"},
 )
 
-PRIMARY_API = "https://dc.hihivr.top/gift/by_month"
-# 备用接口：主用接口不可用时使用，vr / psp 各一套数据
-FALLBACK_APIS = {
-    "vr": "https://vr.qianqiuzy.cn/gift/by_month",
-    "psp": "https://psp.qianqiuzy.cn/gift/by_month",
+# 主用数据源：VR_douchong（qianqiuzy）；备用：dc.yioio.top
+QIANQIUZY_HOSTS = {
+    "vr": "https://vr.qianqiuzy.cn",
+    "psp": "https://psp.qianqiuzy.cn",
 }
+UNION_NAMES = {"vr": "VirtuaReal", "psp": "PSPlive"}
+FALLBACK_API = "https://dc.yioio.top/gift/by_month"
+FALLBACK_REFERER = "https://dc.yioio.top/"
 SOURCE_LABELS = {
-    "dc": "dc.hihivr.top",
-    "qianqiuzy": "qianqiuzy.cn（备用接口）",
+    "qianqiuzy": "QianQiuZy / VR_douchong（qianqiuzy.cn，CC BY-NC-SA 4.0，已汇总排序）",
+    "dc": "dc.yioio.top",
 }
 FAILOVER_COOLDOWN = 600  # 主用接口失败后，多少秒内直接走备用接口
 TIMEOUT = 15.0
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
-)
+MAX_RETRIES = 2
+UA = "nonebot-plugin-vtuber-revenue/1.1 (+https://github.com/coni233/MyQQBot)"
 
 revenue_cmd = on_command("营收", aliases={"营收榜"}, priority=10, block=True)
 
@@ -93,44 +94,132 @@ def _sum_duration(durations: list[str]) -> str:
     return f"{hours}:{minutes:02d}:{seconds:02d}"
 
 
+_site_blocked_until: dict[str, float] = {}
+
+
+def _retry_after(resp: httpx.Response) -> float | None:
+    raw = resp.headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return None
+
+
+async def _get_json(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, object],
+    site: str,
+    headers: dict[str, str] | None = None,
+    retries: int = 0,
+) -> object:
+    """GET JSON，并按 VR_douchong 文档处理限流与重试。"""
+    blocked_until = _site_blocked_until.get(site, 0.0)
+    if blocked_until > time.monotonic():
+        remain = blocked_until - time.monotonic()
+        raise RuntimeError(f"{site} 站点限流中，{remain:.0f} 秒后再试")
+
+    last_exc: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            resp = await client.get(url, params=params, headers=headers)
+            if resp.status_code == 429:
+                wait = _retry_after(resp) or 60.0
+                _site_blocked_until[site] = time.monotonic() + wait
+                raise RuntimeError(f"{site} 站点请求过于频繁，{wait:.0f} 秒后再试")
+            if resp.status_code in {502, 503, 504}:
+                last_exc = RuntimeError(f"HTTP {resp.status_code}")
+                if attempt >= retries:
+                    raise last_exc
+                wait = _retry_after(resp)
+                await asyncio.sleep(max(wait or 0.0, 1.0) + attempt)
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        except (httpx.TransportError, ValueError) as exc:
+            last_exc = exc
+            if attempt >= retries:
+                break
+            await asyncio.sleep(1.0 + attempt)
+
+    raise RuntimeError(f"{site} 站点请求失败：{last_exc}")
+
+
 async def _fetch_from_dc(
     client: httpx.AsyncClient, month: str, filter_: str
 ) -> list[dict]:
-    resp = await client.get(
-        PRIMARY_API,
-        params={"month": month, "filter": filter_},
-        headers={"Referer": "https://dc.hihivr.top/"},
+    data = await _get_json(
+        client,
+        FALLBACK_API,
+        {"month": month, "filter": filter_},
+        "dc",
+        headers={"Referer": FALLBACK_REFERER},
     )
-    resp.raise_for_status()
-    data = resp.json()
     anchors = data.get("anchors") if isinstance(data, dict) else data
     return [a for a in (anchors or []) if isinstance(a, dict)]
 
 
-def _normalize_fallback(anchor: dict, union: str) -> dict:
-    """把备用接口的房间数据补齐成与主用接口一致的字段结构。"""
+def _normalize_qianqiuzy(anchor: dict, union: str) -> dict:
+    """补齐 VR_douchong 接口未返回的 union / total_revenue 字段。"""
     row = dict(anchor)
     gift = float(row.get("gift") or 0)
     guard = float(row.get("guard") or 0)
     super_chat = float(row.get("super_chat") or 0)
     row["union"] = row.get("union") or union
-    # 备用接口不返回 total_revenue，这里用 礼物 + 大航海 + SC 补上
     row["total_revenue"] = float(row.get("total_revenue") or gift + guard + super_chat)
     return row
 
 
-async def _fetch_from_fallback(
+def _source_keys(filter_: str) -> tuple[str, ...]:
+    return ("vr", "psp") if filter_ == "all" else (filter_,)
+
+
+async def _fetch_from_qianqiuzy_month(
     client: httpx.AsyncClient, month: str, filter_: str
 ) -> list[dict]:
-    unions = ("vr", "psp") if filter_ == "all" else (filter_,)
+    current = month == _current_month()
     anchors: list[dict] = []
-    for key in unions:
-        resp = await client.get(FALLBACK_APIS[key], params={"month": month})
-        resp.raise_for_status()
-        data = resp.json()
-        union = "VirtuaReal" if key == "vr" else "PSPlive"
+    for key in _source_keys(filter_):
+        base = QIANQIUZY_HOSTS[key]
+        if current:
+            url = f"{base}/gift"
+            params: dict[str, object] = {"light": 1}
+        else:
+            url = f"{base}/gift/by_month"
+            params = {"month": month}
+        data = await _get_json(
+            client, url, params, f"qianqiuzy:{key}", retries=MAX_RETRIES
+        )
+        rows = data if isinstance(data, list) else []
         anchors.extend(
-            _normalize_fallback(a, union) for a in (data or []) if isinstance(a, dict)
+            _normalize_qianqiuzy(a, UNION_NAMES[key])
+            for a in rows
+            if isinstance(a, dict)
+        )
+    anchors.sort(key=lambda a: float(a.get("total_revenue") or 0), reverse=True)
+    return anchors
+
+
+async def _fetch_from_qianqiuzy_year(
+    client: httpx.AsyncClient, year: str, filter_: str
+) -> list[dict]:
+    anchors: list[dict] = []
+    for key in _source_keys(filter_):
+        base = QIANQIUZY_HOSTS[key]
+        data = await _get_json(
+            client,
+            f"{base}/gift/by_month",
+            {"year": year},
+            f"qianqiuzy:{key}",
+            retries=MAX_RETRIES,
+        )
+        rows = data if isinstance(data, list) else []
+        anchors.extend(
+            _normalize_qianqiuzy(a, UNION_NAMES[key])
+            for a in rows
+            if isinstance(a, dict)
         )
     anchors.sort(key=lambda a: float(a.get("total_revenue") or 0), reverse=True)
     return anchors
@@ -140,28 +229,68 @@ _prefer_fallback_until = 0.0
 
 
 async def _fetch_anchors(month: str, filter_: str) -> tuple[list[dict], str]:
-    """取指定月份的营收榜，主用接口失败时自动改用备用接口。
-
-    返回 (榜单数据, 数据源标识)。主用接口失败后短时间内直接用备用接口，
-    避免一次年度查询里每个月份都去重试已经挂掉的主用接口。
-    """
+    """取指定月份的营收榜：优先 VR_douchong，失败时改用 dc.yioio.top。"""
     global _prefer_fallback_until
     now = time.monotonic()
     if now >= _prefer_fallback_until:
         try:
             async with httpx.AsyncClient(
-                timeout=TIMEOUT, headers={"User-Agent": UA}
+                timeout=TIMEOUT, headers={"User-Agent": UA}, follow_redirects=True
             ) as client:
-                anchors = await _fetch_from_dc(client, month, filter_)
+                anchors = await _fetch_from_qianqiuzy_month(client, month, filter_)
             if not anchors:
                 raise RuntimeError("主用接口没有返回数据")
-            return anchors, "dc"
+            return anchors, "qianqiuzy"
         except Exception as exc:
-            logger.warning("主用营收接口 dc.hihivr.top 不可用，改用备用接口：{}", exc)
+            logger.warning("主用营收接口 VR_douchong 不可用，改用 dc.yioio.top：{}", exc)
             _prefer_fallback_until = now + FAILOVER_COOLDOWN
-    async with httpx.AsyncClient(timeout=TIMEOUT, headers={"User-Agent": UA}) as client:
-        anchors = await _fetch_from_fallback(client, month, filter_)
-    return anchors, "qianqiuzy"
+
+    async with httpx.AsyncClient(
+        timeout=TIMEOUT, headers={"User-Agent": UA}, follow_redirects=True
+    ) as client:
+        anchors = await _fetch_from_dc(client, month, filter_)
+    return anchors, "dc"
+
+
+async def _fetch_year(year: str, filter_: str) -> tuple[list[dict], str]:
+    """取整年营收榜：优先 VR_douchong 的 year 参数，失败时用 dc 逐月汇总。"""
+    global _prefer_fallback_until
+    now = time.monotonic()
+    if now >= _prefer_fallback_until:
+        try:
+            async with httpx.AsyncClient(
+                timeout=TIMEOUT, headers={"User-Agent": UA}, follow_redirects=True
+            ) as client:
+                anchors = await _fetch_from_qianqiuzy_year(client, year, filter_)
+            if not anchors:
+                raise RuntimeError("主用接口没有返回数据")
+            return anchors, "qianqiuzy"
+        except Exception as exc:
+            logger.warning("主用营收接口 VR_douchong 不可用，改用 dc.yioio.top：{}", exc)
+            _prefer_fallback_until = now + FAILOVER_COOLDOWN
+
+    current = datetime.now()
+    if int(year) < current.year:
+        end_month = 12
+    elif int(year) == current.year:
+        end_month = current.month
+    else:
+        return [], "dc"
+
+    monthly: list[tuple[str, list[dict]]] = []
+    async with httpx.AsyncClient(
+        timeout=TIMEOUT, headers={"User-Agent": UA}, follow_redirects=True
+    ) as client:
+        for m in range(1, end_month + 1):
+            month_str = f"{year}{m:02d}"
+            try:
+                month_anchors = await _fetch_from_dc(client, month_str, filter_)
+            except Exception as exc:
+                logger.warning("获取 {} 营收数据失败：{}", month_str, exc)
+                continue
+            if month_anchors:
+                monthly.append((month_str, month_anchors))
+    return _merge_annual(monthly), "dc"
 
 
 def _merge_annual(monthly: list[tuple[str, list[dict]]]) -> list[dict]:
@@ -355,35 +484,19 @@ async def _handle_revenue(
         "营收查询参数：year={} month={} filter={} limit={}", year, month, filter_, limit
     )
 
+    if year and int(year) > datetime.now().year:
+        await matcher.finish("不能查询未来年份")
+
     try:
         if year:
-            # 年份查询只到当前月份：现在是 8 月就查 1-8 月，往年查全年
+            anchors, source = await _fetch_year(year, filter_)
+            sources = {source}
             current = datetime.now()
-            if int(year) < current.year:
-                end_month = 12
-            elif int(year) == current.year:
-                end_month = current.month
-            else:
-                end_month = 0
-            monthly: list[tuple[str, list[dict]]] = []
-            sources: set[str] = set()
-            for m in range(1, end_month + 1):
-                month_str = f"{year}{m:02d}"
-                try:
-                    month_anchors, source = await _fetch_anchors(month_str, filter_)
-                except Exception as exc:
-                    logger.warning("获取 {} 营收数据失败：{}", month_str, exc)
-                    continue
-                sources.add(source)
-                if month_anchors:
-                    monthly.append((month_str, month_anchors))
-            anchors = _merge_annual(monthly)
+            end_month = 12 if int(year) < current.year else current.month
             if end_month == 12:
                 label = f"{year}（全年）"
-            elif end_month > 0:
-                label = f"{year}（1-{end_month}月）"
             else:
-                label = f"{year}"
+                label = f"{year}（1-{end_month}月）"
         else:
             anchors, source = await _fetch_anchors(month, filter_)
             sources = {source}
@@ -400,7 +513,7 @@ async def _handle_revenue(
 
     source_note = " + ".join(
         src for key, src in SOURCE_LABELS.items() if key in sources
-    ) or SOURCE_LABELS["dc"]
+    ) or SOURCE_LABELS["qianqiuzy"]
 
     if await _send_images(matcher, label, filter_, anchors, source_note):
         return
