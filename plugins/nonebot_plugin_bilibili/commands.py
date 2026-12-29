@@ -85,7 +85,13 @@ async def _handle_add(matcher: Matcher, bot: Bot, ctx: CommandContext) -> None:
     if len(ctx.tokens) != 2:
         raise ValueError("用法：/bili add <uid> [-群号]")
     uid = _parse_uid(ctx.tokens[1])
-    uname, avatar = await bilibili_api.get_profile(uid)
+    try:
+        uname, avatar = await bilibili_api.get_profile(uid)
+    except BilibiliApiError as exc:
+        logger.warning(
+            "Bilibili subscription: failed to fetch profile for {}: {}", uid, exc
+        )
+        uname, avatar = str(uid), ""
     added = await repository.add_subscription(
         ctx.group_id or 0,
         uid,

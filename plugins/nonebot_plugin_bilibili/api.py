@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import asyncio
 import time
 from typing import Any
-from urllib.parse import urlparse, unquote_plus
+from urllib.parse import urlparse, unquote_plus, urlencode
 from datetime import datetime, timezone, timedelta
 
 import httpx
@@ -32,6 +33,13 @@ CONSECUTIVE_FAILED_REQUESTS_TO_RESET = 2
 # 重建冷却时间：网络持续故障时避免疯狂重建连接池
 POOL_RESET_COOLDOWN_SECONDS = 30.0
 BILIBILI_TIMEZONE = timezone(timedelta(hours=8))
+WBI_KEY_TTL_SECONDS = 6 * 60 * 60
+WBI_MIXIN_KEY_ENC_TAB = (
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+)
 
 
 class BilibiliApi:
@@ -45,6 +53,9 @@ class BilibiliApi:
         self._client_lock = asyncio.Lock()
         self._consecutive_failed_requests = 0
         self._last_pool_reset = 0.0
+        self._wbi_mixin_key = ""
+        self._wbi_key_expires_at = 0.0
+        self._wbi_key_lock = asyncio.Lock()
 
     def _build_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -190,15 +201,82 @@ class BilibiliApi:
             raise BilibiliApiError(f"B 站接口错误 {code}: {message}")
         return payload, response
 
+    async def _get_wbi_mixin_key(self) -> str:
+        """获取并缓存 WBI 签名密钥。"""
+        now = time.monotonic()
+        if self._wbi_mixin_key and now < self._wbi_key_expires_at:
+            return self._wbi_mixin_key
+        async with self._wbi_key_lock:
+            now = time.monotonic()
+            if self._wbi_mixin_key and now < self._wbi_key_expires_at:
+                return self._wbi_mixin_key
+            try:
+                response = await self._get_response(
+                    f"{self.API}/x/web-interface/nav", None, None
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except BilibiliApiError:
+                raise
+            except (httpx.HTTPError, ValueError) as exc:
+                raise BilibiliApiError(f"获取 B 站 WBI 签名密钥失败：{exc}") from exc
+            if not isinstance(payload, dict):
+                raise BilibiliApiError("B 站 WBI 接口返回了无法识别的数据")
+            wbi_img = (payload.get("data") or {}).get("wbi_img") or {}
+            img_url = str(wbi_img.get("img_url") or "")
+            sub_url = str(wbi_img.get("sub_url") or "")
+            img_key = img_url.rsplit("/", 1)[-1].split(".", 1)[0]
+            sub_key = sub_url.rsplit("/", 1)[-1].split(".", 1)[0]
+            raw_key = img_key + sub_key
+            mixin_key = "".join(raw_key[index] for index in WBI_MIXIN_KEY_ENC_TAB)[:32]
+            if len(mixin_key) != 32:
+                raise BilibiliApiError("B 站 WBI 接口未返回有效的签名密钥")
+            self._wbi_mixin_key = mixin_key
+            self._wbi_key_expires_at = now + WBI_KEY_TTL_SECONDS
+            return mixin_key
+
+    @staticmethod
+    def _sign_wbi_params(params: dict[str, Any], mixin_key: str) -> dict[str, str]:
+        signed = {
+            key: "".join(ch for ch in str(value) if ch not in "!'()*")
+            for key, value in params.items()
+        }
+        signed["wts"] = str(int(time.time()))
+        query = urlencode(sorted(signed.items()))
+        signed["w_rid"] = hashlib.md5(
+            (query + mixin_key).encode("utf-8")
+        ).hexdigest()
+        return signed
+
     async def get_profile(self, uid: int) -> tuple[str, str]:
-        # 主播资料接口匿名即可访问，不携带 Cookie，避免失效 Cookie 触发风控
-        payload = await self._get_json(
-            f"{self.API}/x/web-interface/card",
-            {"mid": uid, "photo": "true"},
-            use_cookie=False,
-        )
-        card = payload.get("data", {}).get("card", {})
-        return str(card.get("name") or uid), str(card.get("face") or "")
+        wbi_error: BilibiliApiError | None = None
+        try:
+            mixin_key = await self._get_wbi_mixin_key()
+            params = self._sign_wbi_params({"mid": str(uid)}, mixin_key)
+            payload = await self._get_json(f"{self.API}/x/space/wbi/acc/info", params)
+            data = payload.get("data") or {}
+            name = str(data.get("name") or "").strip()
+            if name:
+                return name, self._normalize_image_url(data.get("face"))
+            raise BilibiliApiError("B 站空间资料接口未返回昵称")
+        except BilibiliApiError as exc:
+            wbi_error = exc
+            logger.debug(
+                "Bilibili subscription: failed to fetch WBI profile for {}: {}", uid, exc
+            )
+        # 旧资料接口仍可能在其他地区或风控状态下可用，保留为兜底。
+        try:
+            payload = await self._get_json(
+                f"{self.API}/x/web-interface/card",
+                {"mid": uid, "photo": "true"},
+                use_cookie=False,
+            )
+        except BilibiliApiError as fallback_error:
+            raise BilibiliApiError(
+                f"获取 UP 主资料失败：{wbi_error}；旧接口兜底失败：{fallback_error}"
+            ) from fallback_error
+        card = (payload.get("data") or {}).get("card") or {}
+        return str(card.get("name") or uid), self._normalize_image_url(card.get("face"))
 
     async def _get_anchor(self, uid: int) -> tuple[str, str]:
         # 获取主播昵称与头像；接口失败时重试一次，仍失败则回退到订阅昵称
