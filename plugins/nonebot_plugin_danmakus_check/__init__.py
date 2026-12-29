@@ -49,6 +49,8 @@ DEEP_START_TS = 1577808000  # 北京时间 2020-01-01 00:00:00（秒）
 DEEP_POLL_INTERVAL = 2
 DEEP_POLL_TIMEOUT = 90
 MAX_ROWS = 25
+DANMAKUS_ENABLED = False
+DANMAKUS_UNAVAILABLE_MESSAGE = "Danmakus 数据源已停运，/查成分 暂时无法使用。"
 
 check_cmd = on_command("查成分", aliases={"dd"}, priority=10, block=True)
 
@@ -910,6 +912,9 @@ def _deep_text(uid: int, result: dict, range_label: str) -> str:
 
 @check_cmd.handle()
 async def _handle(matcher: Matcher, event: MessageEvent, arg: Message = CommandArg()):
+    if not DANMAKUS_ENABLED:
+        await matcher.finish(DANMAKUS_UNAVAILABLE_MESSAGE)
+
     tokens = arg.extract_plain_text().strip().split()
     deep = False
     if tokens and tokens[0].lower() == "deep":
